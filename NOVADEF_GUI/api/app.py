@@ -360,6 +360,11 @@ LAUNCHER_NETWORK_NAME = "launcher_default"
 PROMETHEUS_SCENARIO_ALIAS = "scenario_victim"
 ATTACKER_SCENARIO_ALIAS = "scenario_attacker"
 SCENARIO_CATALOG_PATH = _CATALOG_DIR / "scenario_catalog.json"
+# Same value PMP's Launcher injects into Falco (see PMP_NOVADEF/Launcher/.env),
+# so Asset Registry lookups match what Falco emits as output_fields["machine_id"].
+MACHINE_ID = os.getenv("MACHINE_ID", "")
+ASSET_REGISTRY_API_URL = os.getenv("ASSET_REGISTRY_API_URL", "http://asset_registry_api:8004")
+REGISTRY_WRITE_KEY = os.getenv("REGISTRY_WRITE_KEY", "")
 
 
 def _scenario_seed_run_id(scenario_id: str) -> str:
@@ -448,7 +453,7 @@ def _ensure_persistent_scenario(
     seed_run_id = _scenario_seed_run_id(scenario_id)
     scenario = _ensure_scenario_for_run(seed_run_id)
     scenario["scenario_id"] = scenario_id
-    _sync_pmp_observation_with_scenario(scenario)
+    _sync_pmp_observation_with_scenario(scenario, seed_run_id)
     _upsert_scenario_catalog_entry(scenario_id, scenario, display_name=display_name, template=template)
     return scenario
 
@@ -2761,23 +2766,43 @@ def _scenario_static_launcher_ip(scenario_key: str, role: str) -> str:
     return f"{_SCENARIO_STATIC_IP_BASE}{offset}"
 
 
-def _ensure_launcher_network_alias(container_name: str, role: str, alias: str, scenario_key: str = "") -> None:
+def _push_asset_registry_entry(ip: str, container_id: str, role: str, scenario_id: str, run_id: str) -> None:
+    """Best-effort PUT to the Asset Registry; failures are logged, never raised."""
+    try:
+        payload = json.dumps({
+            "ip": ip, "machine_id": MACHINE_ID, "container_id": container_id,
+            "role": role, "scenario_id": scenario_id, "run_id": run_id,
+        }).encode("utf-8")
+        req = urlrequest.Request(
+            f"{ASSET_REGISTRY_API_URL}/registry/container/{container_id}",
+            data=payload, method="PUT",
+            headers={"Content-Type": "application/json", "X-Registry-Write-Key": REGISTRY_WRITE_KEY},
+        )
+        urlrequest.urlopen(req, timeout=3)
+    except Exception as e:
+        print(f"[asset-registry] push failed for {container_id}: {e}", flush=True)
+
+
+def _ensure_launcher_network_alias(container_name: str, role: str, alias: str, scenario_key: str = "") -> tuple[str, str] | None:
     """
     Ensure the current scenario container is reachable from launcher_default
     with a stable alias so static PMP targets remain valid, and with a
     static, scenario-derived IP (see _scenario_static_launcher_ip) so the
     address itself is a unique-per-scenario identifier instead of whatever
     Docker's next-free-address allocator happens to hand out.
+
+    Returns (container_id, ip) on success, None if the container/network
+    could not be resolved — used by callers to push an Asset Registry entry.
     """
     try:
         network = DOCKER_CLIENT.networks.get(LAUNCHER_NETWORK_NAME)
     except Exception:
-        return
+        return None
 
     try:
         target = DOCKER_CLIENT.containers.get(container_name)
     except Exception:
-        return
+        return None
 
     static_ip = _scenario_static_launcher_ip(scenario_key or container_name, role)
 
@@ -2807,7 +2832,7 @@ def _ensure_launcher_network_alias(container_name: str, role: str, alias: str, s
         attached_aliases = set((attached or {}).get("Aliases") or [])
         attached_ip = str((attached or {}).get("IPAMConfig", {}).get("IPv4Address") or (attached or {}).get("IPAddress") or "")
         if attached and alias in attached_aliases and attached_ip == static_ip:
-            return
+            return target.id, static_ip
         if attached:
             try:
                 network.disconnect(target, force=True)
@@ -2815,11 +2840,17 @@ def _ensure_launcher_network_alias(container_name: str, role: str, alias: str, s
                 pass
         try:
             network.connect(target, aliases=[alias], ipv4_address=static_ip)
+            return target.id, static_ip
         except Exception as e:
             print(f"[scenario-sync] Static IP {static_ip} unavailable for {container_name}, falling back to auto-assign: {e}", flush=True)
             network.connect(target, aliases=[alias])
+            target.reload()
+            fallback_attached = ((target.attrs or {}).get("NetworkSettings", {}).get("Networks", {}) or {}).get(LAUNCHER_NETWORK_NAME) or {}
+            fallback_ip = str(fallback_attached.get("IPAMConfig", {}).get("IPv4Address") or fallback_attached.get("IPAddress") or "")
+            return target.id, fallback_ip
     except Exception as e:
         print(f"[scenario-sync] Failed to bind alias {alias} for {container_name}: {e}", flush=True)
+        return None
 
 
 def _ensure_container_on_network(container_name: str, network_name: str, alias: str | None = None) -> None:
@@ -2979,10 +3010,10 @@ def _rebind_global_tshark(victim_container_name: str) -> None:
         print(f"[scenario-sync] Failed to (re)create tshark_novadef for {victim_container_name}: {e}", flush=True)
 
 
-def _sync_pmp_observation_with_scenario(scenario: dict[str, Any]) -> None:
+def _sync_pmp_observation_with_scenario(scenario: dict[str, Any], run_id: str = "") -> None:
     """
     Keep PMP observation components aligned with the currently active per-run
-    scenario containers.
+    scenario containers, and push their identity to the Asset Registry.
     """
     victim = str(scenario.get("victim_container_name") or "").strip()
     attacker = str(scenario.get("attacker_container_name") or "").strip()
@@ -2990,9 +3021,13 @@ def _sync_pmp_observation_with_scenario(scenario: dict[str, Any]) -> None:
     scenario_key = str(scenario.get("scenario_id") or scenario.get("project") or network_name or victim).strip()
     if not victim:
         return
-    _ensure_launcher_network_alias(victim, role="victim", alias=PROMETHEUS_SCENARIO_ALIAS, scenario_key=scenario_key)
+    victim_identity = _ensure_launcher_network_alias(victim, role="victim", alias=PROMETHEUS_SCENARIO_ALIAS, scenario_key=scenario_key)
+    if victim_identity:
+        _push_asset_registry_entry(victim_identity[1], victim_identity[0], "victim", scenario_key, run_id)
     if attacker:
-        _ensure_launcher_network_alias(attacker, role="attacker", alias=ATTACKER_SCENARIO_ALIAS, scenario_key=scenario_key)
+        attacker_identity = _ensure_launcher_network_alias(attacker, role="attacker", alias=ATTACKER_SCENARIO_ALIAS, scenario_key=scenario_key)
+        if attacker_identity:
+            _push_asset_registry_entry(attacker_identity[1], attacker_identity[0], "attacker", scenario_key, run_id)
     if network_name:
         _ensure_container_on_network("pmp-soarca-core", network_name)
         _ensure_container_on_network("pmp-soarca-executor-ssh", network_name)
@@ -3156,6 +3191,8 @@ def _ensure_scenario_for_run(run_id: str) -> dict[str, Any]:
                 restart_policy={"Name": "unless-stopped"},
                 environment=victim_env,
                 cap_add=["NET_ADMIN"],
+                # exp2's encryption workers otherwise saturate the whole host.
+                nano_cpus=4_000_000_000,
                 labels=_scenario_container_labels(run_id, "victim", project),
                 volumes={
                     str(log_dir): {"bind": "/var/novadef/logs", "mode": "rw"},
@@ -9594,7 +9631,7 @@ def _run_background(experiment: str, run_id: str) -> None:
             "telemetry_dir": str(existing_run.get("scenario_telemetry_dir") or existing_run.get("telemetry_dir") or ""),
             "reports_dir": str(existing_run.get("scenario_reports_dir") or existing_run.get("reports_dir") or ""),
         }
-        _sync_pmp_observation_with_scenario(scenario)
+        _sync_pmp_observation_with_scenario(scenario, run_id)
     else:
         if shared_scenario_run and scenario_id:
             catalog = _load_scenario_catalog()
@@ -9629,7 +9666,7 @@ def _run_background(experiment: str, run_id: str) -> None:
                 STATE["victim_container_name"] = str(scenario.get("victim_container_name") or "") or None
                 STATE["attacker_container_name"] = str(scenario.get("attacker_container_name") or "") or None
         _persist_runtime_state()
-        _sync_pmp_observation_with_scenario(scenario)
+        _sync_pmp_observation_with_scenario(scenario, run_id)
     # Timing model:
     # 1) wait until containers are actually ready (timeout safety gate),
     # 2) wait 15s before the victim starts being monitored,

@@ -1,0 +1,60 @@
+services:
+  asset_registry_redis:
+    image: redis:8.6.0
+    container_name: asset_registry_redis
+    profiles: ["asset_registry.redis"]
+    labels:
+      - "novadef.role=infrastructure"
+    environment:
+      - TZ=${TZ:-UTC}
+    command: >
+      sh -c 'exec redis-server /usr/local/etc/redis/redis.conf
+      --port ${REDIS_PORT:-6379}
+      --requirepass ${REDIS_PASSWORD}'
+    volumes:
+      - ${AFD}/Configuration_Files/Redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "${REDIS_PORT:-6379}", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+
+  asset_registry_api:
+    image: asset_registry_api:latest
+    build:
+      context: ${AFD}
+      dockerfile: Docker/Dockerfile/asset_registry_api.dockerfile
+    container_name: asset_registry_api
+    profiles: ["asset_registry.api"]
+    labels:
+      - "novadef.role=infrastructure"
+    environment:
+      - TZ=${TZ:-UTC}
+      - REDIS_HOST=${REDIS_HOST:-asset_registry_redis}
+      - REDIS_PORT=${REDIS_PORT:-6379}
+      - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - REGISTRY_WRITE_KEY=${REGISTRY_WRITE_KEY}
+      - REGISTRY_ENTRY_TTL_SECONDS=${REGISTRY_ENTRY_TTL_SECONDS:-90}
+      - ASSET_REGISTRY_API_PORT=${ASSET_REGISTRY_API_PORT:-8004}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:${ASSET_REGISTRY_API_PORT:-8004}/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+
+networks:
+  default:
+    external: true
+    name: launcher_default

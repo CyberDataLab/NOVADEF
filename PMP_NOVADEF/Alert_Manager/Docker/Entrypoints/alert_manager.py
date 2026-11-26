@@ -26,7 +26,6 @@ import math
 import os
 import re
 import signal
-import socket
 import threading
 import time
 from datetime import datetime, timezone
@@ -79,56 +78,6 @@ def _falco_priority_rank(priority: str) -> int:
 
 _FALCO_MIN_PRIORITY_RANK = _falco_priority_rank(FALCO_MIN_PRIORITY)
 
-# Falco host-level rules (file/process activity, e.g. ransomware encryption)
-# often carry no network fields at all — there is no src/dst IP to extract from
-# a local `openssl enc` syscall. Resolve the currently active scenario victim
-# dynamically (DNS of the scenario hostname) so those events can still be
-# attributed to a victim_ip and correlated into a campaign. Same pattern as
-# MISP's _resolve_victim_ip().
-#
-# This hostname is a fixed architectural contract (the alias NOVADEF_GUI's
-# app.py always binds via _ensure_launcher_network_alias()), not something an
-# operator tunes — hardcoded, not an env var.
-_SCENARIO_VICTIM_HOSTNAME = "scenario_victim"
-
-
-def _resolve_victim_ip_uncached() -> str:
-    # NOTE (verify in a real run before/soon after this change ships): there
-    # used to be a hardcoded fallback IP here for when DNS resolution fails.
-    # It was removed as dead weight — _parse_falco_event() already drops an
-    # event cleanly when victim_ip is empty, which is safer than silently
-    # mis-attributing it to a guessed IP. But if Falco-sourced alerts start
-    # disappearing from pmp_alerts after this, that means resolution was
-    # failing more often than the code's own history suggested — the fix is
-    # to repair the DNS/alias resolution, NOT to reintroduce a guessed IP.
-    try:
-        return socket.gethostbyname(_SCENARIO_VICTIM_HOSTNAME)
-    except Exception:
-        return ""
-
-
-# Cached briefly: an uncached lookup pays the full DNS delay (~10s measured,
-# right after the alias rebinds on each experiment launch) on every one of
-# the hundreds/sec of host events a ransomware run can produce.
-_victim_ip_cache_lock = threading.Lock()
-_victim_ip_cache_value: str = ""
-_victim_ip_cache_at: float = 0.0
-_VICTIM_IP_CACHE_TTL_SECS = 30.0
-
-
-def _resolve_victim_ip() -> str:
-    global _victim_ip_cache_value, _victim_ip_cache_at
-    now = time.time()
-    with _victim_ip_cache_lock:
-        if _victim_ip_cache_value and (now - _victim_ip_cache_at) < _VICTIM_IP_CACHE_TTL_SECS:
-            return _victim_ip_cache_value
-    resolved = _resolve_victim_ip_uncached()
-    with _victim_ip_cache_lock:
-        _victim_ip_cache_value = resolved
-        _victim_ip_cache_at = now
-    return resolved
-
-
 # Window in seconds within which two events on the same victim IP are considered
 # the same campaign. Default 30 min.
 CAMPAIGN_WINDOW_SECS = int(os.getenv("ALERT_MANAGER_CAMPAIGN_WINDOW_SECS"))
@@ -170,7 +119,7 @@ def _epoch_bucket(ts_unix: float) -> int:
 
 
 def _make_campaign_id(victim_ip: str, epoch_bucket: int) -> str:
-    safe_ip = victim_ip.replace(".", "_")
+    safe_ip = victim_ip.replace(".", "_").replace(":", "_")
     return f"camp_{safe_ip}_{epoch_bucket}"
 
 
@@ -358,11 +307,14 @@ def _parse_falco_event(obj: dict) -> Optional[dict]:
     if not victim_ip:
         # Host-level rules (file/process activity, e.g. ransomware encryption via
         # `openssl enc`) carry no network fields — there is no src/dst IP on a
-        # local syscall. Attribute the event to the currently active scenario
-        # victim so it can still be correlated into a campaign.
-        victim_ip = _resolve_victim_ip()
-        if not victim_ip:
-            # DNS resolution failed — drop rather than guess a victim IP.
+        # local syscall. Use container.id/machine_id (always present on these
+        # events) as a stable, network-independent identity to correlate on.
+        container_id = str(output_fields.get("container.id") or "").strip()
+        machine_id = str(output_fields.get("machine_id") or "").strip()
+        if container_id:
+            victim_ip = f"ctr:{machine_id}:{container_id}"
+        else:
+            # Nothing reliable to correlate on — drop rather than guess.
             return None
 
     ts_str = output_fields.get("evt.time") or obj.get("time") or ""
@@ -531,6 +483,7 @@ def _build_tapcd_compat_alert(parsed: dict, campaign_id: str) -> Optional[dict]:
         # Always carry rule + tags, not just for ransomware — keeps future
         # Falco rules identifiable without a per-attack-type special case.
         msg = f"{rule} - {tags}" if tags else rule
+        output_fields = parsed.get("output_fields") or {}
         return {
             "timestamp": snort_ts,
             "msg": msg,
@@ -539,6 +492,12 @@ def _build_tapcd_compat_alert(parsed: dict, campaign_id: str) -> Optional[dict]:
             "src_ip": victim_ip,
             "dst_ip": victim_ip,
             "campaign_id": campaign_id,
+            # Informational only (not used for correlation) — victim_ip above
+            # is already "ctr:<machine_id>:<container_id>", these are just a
+            # more readable breakdown of the same identity for log inspection.
+            "container_id": output_fields.get("container.id") or "",
+            "container_name": output_fields.get("container.name") or "",
+            "machine_id": output_fields.get("machine_id") or "",
         }
 
     if src == "network_intrusion_alerts":
