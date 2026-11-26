@@ -46,6 +46,7 @@ async def upsert_entry(entry: ContainerRegistryWrite) -> ContainerRegistryEntry:
         pipe.set(f"registry:by_container:{compound_id}", full_entry.model_dump_json(), ex=ttl)
         pipe.set(f"registry:by_ip:{entry.ip}", compound_id, ex=ttl)
         pipe.sadd(f"registry:scenario_members:{entry.scenario_id}", compound_id)
+        pipe.expire(f"registry:scenario_members:{entry.scenario_id}", ttl)
         await pipe.execute()
     return full_entry
 
