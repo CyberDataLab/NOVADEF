@@ -55,6 +55,9 @@ HOST_RANSOMWARE_COOLDOWN_SECS = int(os.getenv('HOST_RANSOMWARE_COOLDOWN_SECS', '
 # (exp3 hybrid consolidation). Prevents adopting events from previous runs.
 EVENT_CONSOLIDATION_WINDOW_SECS = int(os.getenv('EVENT_CONSOLIDATION_WINDOW_SECS', '900'))  # 15 min
 MISP_TEXT_ATTR_MAXLEN = int(os.getenv('MISP_TEXT_ATTR_MAXLEN', '950'))
+# TO DO: Borrar este bloque (hasta SCENARIO_VICTIM_IP) y _resolve_victim_ip() -
+# sustituido por _resolve_victim_ip_for_falco(), que consulta el Asset Registry
+# en vez del alias DNS global (que solo soporta un escenario a la vez).
 _SCENARIO_VICTIM_IP_ENV = os.getenv('SCENARIO_VICTIM_IP', '')
 _SCENARIO_VICTIM_HOSTNAME = os.getenv('SCENARIO_VICTIM_HOSTNAME', 'scenario_victim')
 
@@ -76,6 +79,36 @@ def _resolve_victim_ip() -> str:
         return _SCENARIO_VICTIM_IP_FALLBACK
 
 SCENARIO_VICTIM_IP = _resolve_victim_ip()
+
+ASSET_REGISTRY_API_URL = os.getenv('ASSET_REGISTRY_API_URL', 'http://asset_registry_api:8004')
+REGISTRY_IP_CACHE_TTL_SECS = int(os.getenv('REGISTRY_IP_CACHE_TTL_SECS', '10'))
+_registry_ip_cache: dict = {}  # (machine_id, container_id) -> (ip, fetched_at)
+
+
+def _resolve_victim_ip_for_falco(fields: dict, fallback: str) -> str:
+    """Resolves a Falco alert's victim IP via the Asset Registry (machine_id +
+    container_id -> ip); falls back to the alert's own dst_ip (already
+    ctr:<machine_id>:<container_id> for host-only events, set by Alert_Manager)
+    if the registry has no entry yet or is unreachable."""
+    machine_id = str(fields.get('machine_id', '') or '').strip()
+    container_id = str(fields.get('container.id', '') or '').strip()
+    if machine_id and container_id:
+        cached = _registry_ip_cache.get((machine_id, container_id))
+        if cached and (time.time() - cached[1]) < REGISTRY_IP_CACHE_TTL_SECS:
+            return cached[0]
+        try:
+            resp = requests.get(
+                f"{ASSET_REGISTRY_API_URL}/registry/by-container/{machine_id}/{container_id}",
+                timeout=3,
+            )
+            if resp.status_code == 200:
+                ip = str(resp.json().get('ip') or '').strip()
+                if ip:
+                    _registry_ip_cache[(machine_id, container_id)] = (ip, time.time())
+                    return ip
+        except Exception as e:
+            logger.debug(f"[asset-registry] lookup failed for {machine_id}/{container_id}: {e}")
+    return fallback
 
 # Topic where the soarca-trigger reads TAPCD profiles (profiles_out format).
 # Publishing Falco ransomware events directly here bypasses stream_low/prep_pred
@@ -658,8 +691,10 @@ def process_alert_to_misp(misp, topic, alert_data):
         # buckets produce a different key for every re-emission → multiple MISP events.
         evt_bucket = datetime.utcnow().strftime('%Y-%m-%dT%H:%M')
 
+        _victim_ip_now = _resolve_victim_ip_for_falco(fields, str(alert_data.get('dst_ip') or ''))
+        dst_ip = _victim_ip_now
+
         if is_lab_ransomware:
-            _victim_ip_now = _resolve_victim_ip()
             # Prefer campaign_id (run_id) as dedup scope so consecutive experiments
             # in the same scenario (exp2 then exp3) don't collide even if they share
             # the same victim IP and fall within the same 30-min time bucket.
@@ -676,7 +711,6 @@ def process_alert_to_misp(misp, topic, alert_data):
                     logger.info(f"[DEDUP-PERSIST] Ransomware host ya procesado (clave={dedup_key})")
                 return
         else:
-            _victim_ip_now = SCENARIO_VICTIM_IP
             dedup_key = f"falco|{rule}|{priority}"
 
         now = time.time()
@@ -858,11 +892,11 @@ def process_alert_to_misp(misp, topic, alert_data):
 
     # ── Resolver la clave de campaña para agrupar alertas ────────────────────
     # Prioridad:
-    #   1. campaign_id explícito (run_id de la API) → clave más precisa, une
-    #      vectores distintos (red + host) del mismo experimento aunque la IP
-    #      víctima cambie entre escenarios.
-    #   2. dst_ip (IP de la víctima) → fallback cuando no hay campaign_id.
-    #      Une alertas de red y Falco que atacan el mismo host en la misma sesión.
+    #   1. dst_ip (IP de la víctima) → para falco_events ya viene resuelta vía
+    #      el Asset Registry (_resolve_victim_ip_for_falco, más arriba), así
+    #      que une alertas de red y host del mismo ataque sin depender de
+    #      campaign_id, incluso con varios escenarios concurrentes.
+    #   2. campaign_id explícito → fallback cuando no hay dst_ip resuelto.
     #   3. "unknown" → último recurso para alertas sin contexto.
     _explicit_campaign_id = ""
     if topic == 'network_intrusion_alerts':
@@ -870,22 +904,7 @@ def process_alert_to_misp(misp, topic, alert_data):
     elif topic == 'falco_events':
         _explicit_campaign_id = _falco_campaign_id
 
-    # IMPORTANT: the victim_key MUST be stable across all alerts of the same
-    # campaign/victim, regardless of whether a given alert happens to carry a
-    # campaign_id. Falco emits the SAME ransomware event many times per second,
-    # but only SOME emissions capture proc.env[CAMPAIGN_ID]. If campaign_id
-    # decided the key, the campaign_id-bearing emissions and the campaign_id-less
-    # emissions would map to two different keys → two MISP events for one attack.
-    #
-    # The victim IP is the single stable identity shared by BOTH attack phases
-    # (network spraying targets dst_ip == victim; Falco ransomware fires on the
-    # victim host). Keying both on the victim IP guarantees the two phases of an
-    # exp3 hybrid campaign map to the SAME _victim_key → ONE MISP event,
-    # regardless of arrival order or whether campaign_id was captured.
-    # campaign_id is still stored as an attribute for traceability.
-    if topic == 'falco_events':
-        _victim_key = str(_resolve_victim_ip())
-    elif dst_ip:
+    if dst_ip:
         _victim_key = str(dst_ip)
     elif _explicit_campaign_id and _explicit_campaign_id not in ("<N/A>", "N/A", "none", "null"):
         _victim_key = f"campaign:{_explicit_campaign_id}"
@@ -971,7 +990,7 @@ def process_alert_to_misp(misp, topic, alert_data):
     # event from a previous experiment run.
     if existing_event_id is None and topic == 'falco_events':
         try:
-            _vip = str(_resolve_victim_ip())
+            _vip = str(dst_ip)
             from datetime import datetime as _dt, timedelta as _td
             _date_from = (_dt.utcnow() - _td(hours=2)).strftime("%Y-%m-%d")
             # Search by value (attribute index) AND list recent events (no value

@@ -8,6 +8,7 @@
 # ================================================================
 set -euo pipefail
 
+MISP_WEB_PORT=8081
 MISP_API_KEY="NOVADEFMISPINTEGRATIONKEYpmp1234567890ab"
 ADMIN_EMAIL="admin@admin.test"
 SHODAN_KEY="TU_API_KEY_DE_SHODAN"
@@ -314,7 +315,7 @@ echo ""
 echo "⏳ [5/8] Esperando a que MISP web responda (hasta 300s)..."
 MAX_WAIT=300
 ELAPSED=0
-until curl -s -o /dev/null -w "%{http_code}" http://localhost:8080 2>/dev/null | grep -qE "^(200|301|302)$"; do
+until curl -s -o /dev/null -w "%{http_code}" http://localhost:${MISP_WEB_PORT} 2>/dev/null | grep -qE "^(200|301|302)$"; do
     if [ "$ELAPSED" -ge "$MAX_WAIT" ]; then
         _warn "MISP no respondió en ${MAX_WAIT}s. Continuando de todos modos..."
         break
@@ -380,7 +381,7 @@ _ok "PHP-FPM reiniciado (schema a_* de correlaciones cargado en memoria)."
 # (el integrador no debe arrancar si MISP aún está calentando PHP-FPM)
 _log "Esperando que MISP vuelva a responder tras reinicio PHP-FPM..."
 for _i in $(seq 1 30); do
-    curl -s -o /dev/null -w "%{http_code}" http://localhost:8080 2>/dev/null \
+    curl -s -o /dev/null -w "%{http_code}" http://localhost:${MISP_WEB_PORT} 2>/dev/null \
         | grep -qE "^(200|301|302)$" && _ok "MISP web OK (${_i}x2s)." && break
     sleep 2
 done
@@ -499,7 +500,7 @@ _ok "NGINX estabilizado (sin masters huérfanos)."
 # Esperar a que MISP vuelva a responder antes de arrancar el integrador
 _log "Esperando que MISP responda tras reinicio PHP-FPM..."
 for _i in $(seq 1 30); do
-    curl -s -o /dev/null -w "%{http_code}" http://localhost:8080 2>/dev/null \
+    curl -s -o /dev/null -w "%{http_code}" http://localhost:${MISP_WEB_PORT} 2>/dev/null \
         | grep -qE "^(200|301|302)$" && _ok "MISP web OK." && break
     sleep 2
 done
@@ -578,5 +579,5 @@ _ok "Estado MISP limpio para ejecución de experimentos."
 
 echo ""
 echo "✅ MISP completamente funcional."
-echo "   🌍 Web:  http://localhost:8080  ($ADMIN_EMAIL / admin)"
+echo "   🌍 Web:  http://localhost:${MISP_WEB_PORT}  ($ADMIN_EMAIL / admin)"
 echo "   🔑 API:  $MISP_API_KEY"

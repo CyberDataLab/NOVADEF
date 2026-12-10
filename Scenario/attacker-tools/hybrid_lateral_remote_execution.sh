@@ -79,7 +79,7 @@ fi
 
 SOURCE_IPS=()
 for last_octet in $(seq "${SOURCE_IP_START}" "${SOURCE_IP_END}"); do
-  SOURCE_IPS+=("172.18.0.${last_octet}")
+  SOURCE_IPS+=("172.20.0.${last_octet}")
 done
 
 TARGET_USERS=(

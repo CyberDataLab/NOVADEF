@@ -357,6 +357,12 @@ LOCAL_RUNTIME_ROOT = RUNTIME_STATE_FILE.parent
 SCENARIO_ROOT = HOST_RUNTIME_ROOT / "scenarios"
 _CATALOG_DIR = LOCAL_RUNTIME_ROOT / "scenarios"
 LAUNCHER_NETWORK_NAME = "launcher_default"
+# Centralizes the subnet launcher_default is pinned to (written by the
+# orchestrator into .novadef_orchestrator_env) instead of hardcoding the
+# octets in every IP-prefix check below. TODO: a proper design should derive
+# this at runtime (e.g. inspecting the actual network) rather than an env var.
+LAUNCHER_NETWORK_SUBNET_PREFIX = os.getenv("LAUNCHER_DEFAULT_SUBNET_PREFIX", "172.20.0")
+_LAUNCHER_SUBNET_IP_PREFIX = LAUNCHER_NETWORK_SUBNET_PREFIX.rsplit(".", 1)[0] + "."
 PROMETHEUS_SCENARIO_ALIAS = "scenario_victim"
 ATTACKER_SCENARIO_ALIAS = "scenario_attacker"
 SCENARIO_CATALOG_PATH = _CATALOG_DIR / "scenario_catalog.json"
@@ -365,6 +371,9 @@ SCENARIO_CATALOG_PATH = _CATALOG_DIR / "scenario_catalog.json"
 MACHINE_ID = os.getenv("MACHINE_ID", "")
 ASSET_REGISTRY_API_URL = os.getenv("ASSET_REGISTRY_API_URL", "http://asset_registry_api:8004")
 REGISTRY_WRITE_KEY = os.getenv("REGISTRY_WRITE_KEY", "")
+ASSET_REGISTRY_REFRESH_INTERVAL_SECONDS = int(os.getenv("ASSET_REGISTRY_REFRESH_INTERVAL_SECONDS", "30"))
+# Dedup guard: a run_id already in here has a refresh thread running for it.
+_ASSET_REGISTRY_REFRESH_RUNS: set[str] = set()
 
 
 def _scenario_seed_run_id(scenario_id: str) -> str:
@@ -898,7 +907,7 @@ def _container_launcher_ip(container_name: str) -> str | None:
             return str(info["IPAddress"])
         for net_info in nets.values():
             ip = str((net_info or {}).get("IPAddress") or "")
-            if ip.startswith("172.18."):
+            if ip.startswith(_LAUNCHER_SUBNET_IP_PREFIX):
                 return ip
     except Exception:
         pass
@@ -930,7 +939,7 @@ def _victim_capture_interfaces(container_name: str) -> list[str]:
             ifname, cidr = parts[0], parts[1]
             if ifname == "lo":
                 continue
-            if cidr.startswith("172.18."):
+            if cidr.startswith(_LAUNCHER_SUBNET_IP_PREFIX):
                 scenario_if = ifname
             else:
                 other_ifs.append(ifname)
@@ -1191,7 +1200,7 @@ def _victim_attack_interface(container_name: str) -> str:
             # Fall back to any 172.18.0.x address on launcher_default subnet.
             for net_info in nets.values():
                 ip = str((net_info or {}).get("IPAddress") or "")
-                if ip.startswith("172.18."):
+                if ip.startswith(_LAUNCHER_SUBNET_IP_PREFIX):
                     target_ip = ip
                     break
         if target_ip:
@@ -2511,8 +2520,8 @@ def _reset_victim_iptables(victim_container_name: str) -> None:
              # 3. Reinstall SOARCA SSH priority rule
              "iptables -N NOVADEF_SOARCA_SSH 2>/dev/null || true; "
              "iptables -F NOVADEF_SOARCA_SSH 2>/dev/null || true; "
-             "iptables -A NOVADEF_SOARCA_SSH -p tcp --dport 2222 -s 172.18.0.0/24 -j ACCEPT 2>/dev/null || true; "
-             "iptables -I INPUT 1 -p tcp --dport 2222 -s 172.18.0.0/24 -j NOVADEF_SOARCA_SSH 2>/dev/null || true; "
+             f"iptables -A NOVADEF_SOARCA_SSH -p tcp --dport 2222 -s {LAUNCHER_NETWORK_SUBNET_PREFIX}.0/24 -j ACCEPT 2>/dev/null || true; "
+             f"iptables -I INPUT 1 -p tcp --dport 2222 -s {LAUNCHER_NETWORK_SUBNET_PREFIX}.0/24 -j NOVADEF_SOARCA_SSH 2>/dev/null || true; "
              "echo [reset] iptables cleaned"],
             user="0:0", stdout=True, stderr=True,
         )
@@ -2741,24 +2750,24 @@ def _reset_operational_artifacts() -> None:
         pass
 
 
-# Reserved block inside launcher_default's 172.18.0.0/16 for scenario victim/
-# attacker containers on launcher_default. Docker's default sequential IP
-# assignment otherwise hands out the first free address after the ~30 fixed
-# infra containers (kafka, misp, soarca, grafana, ...) — since normally only
-# one scenario is active at a time, every new scenario's victim landed on the
-# SAME address (172.18.0.27) as soon as the previous scenario was deleted.
+# Reserved block inside launcher_default's subnet (LAUNCHER_NETWORK_SUBNET_PREFIX)
+# for scenario victim/attacker containers on launcher_default. Docker's default
+# sequential IP assignment otherwise hands out the first free address after the
+# ~30 fixed infra containers (kafka, misp, soarca, grafana, ...) — since normally
+# only one scenario is active at a time, every new scenario's victim landed on
+# the SAME address (e.g. x.x.0.27) as soon as the previous scenario was deleted.
 # TAPCD/SOARCA correctly scope profiles by scenario_id, but the IP itself was
 # never unique across scenarios, so anything keying off IP alone (dedup
 # guards, "same victim" checks, MISP event correlation) saw what looked like
 # a repeat of the same host. Assigning a stable, scenario-derived static IP
 # here — instead of leaving it to Docker's next-free-address allocator —
 # makes the victim's launcher_default IP a real per-scenario identifier.
-_SCENARIO_STATIC_IP_BASE = "172.18.100."
+_SCENARIO_STATIC_IP_BASE = f"{_LAUNCHER_SUBNET_IP_PREFIX}100."
 _SCENARIO_STATIC_IP_RANGE = 200  # .1-.200; .201+ left free for manual/ad-hoc use
 
 
 def _scenario_static_launcher_ip(scenario_key: str, role: str) -> str:
-    """Deterministic, collision-resistant 172.18.100.x address for this
+    """Deterministic, collision-resistant x.x.100.x address for this
     scenario+role, derived from the scenario_id (stable across restarts of
     the SAME scenario, distinct across DIFFERENT scenarios)."""
     digest = hashlib.sha256(f"{scenario_key}:{role}".encode("utf-8")).hexdigest()
@@ -2767,7 +2776,14 @@ def _scenario_static_launcher_ip(scenario_key: str, role: str) -> str:
 
 
 def _push_asset_registry_entry(ip: str, container_id: str, role: str, scenario_id: str, run_id: str) -> None:
-    """Best-effort PUT to the Asset Registry; failures are logged, never raised."""
+    """Best-effort PUT to the Asset Registry; failures are logged, never raised.
+
+    container_id is truncated to Docker's 12-char short form, matching what
+    Falco reports as output_fields["container.id"] - MISP looks entries up by
+    that short ID, so storing the full 64-char docker-py id here would make
+    every by-container lookup miss.
+    """
+    container_id = container_id[:12]
     try:
         payload = json.dumps({
             "ip": ip, "machine_id": MACHINE_ID, "container_id": container_id,
@@ -2781,6 +2797,34 @@ def _push_asset_registry_entry(ip: str, container_id: str, role: str, scenario_i
         urlrequest.urlopen(req, timeout=3)
     except Exception as e:
         print(f"[asset-registry] push failed for {container_id}: {e}", flush=True)
+
+
+def _delete_asset_registry_scenario(scenario_id: str) -> None:
+    """Best-effort DELETE of a scenario's registry entries; failures are logged, never raised."""
+    try:
+        req = urlrequest.Request(
+            f"{ASSET_REGISTRY_API_URL}/registry/scenario/{scenario_id}",
+            method="DELETE",
+            headers={"X-Registry-Write-Key": REGISTRY_WRITE_KEY},
+        )
+        urlrequest.urlopen(req, timeout=3)
+    except Exception as e:
+        print(f"[asset-registry] delete failed for scenario {scenario_id}: {e}", flush=True)
+
+
+def _asset_registry_refresh_loop(run_id: str, entries: list[tuple[str, str, str, str]]) -> None:
+    """Keeps re-PUTting entries every ASSET_REGISTRY_REFRESH_INTERVAL_SECONDS while the run is active."""
+    try:
+        while True:
+            time.sleep(ASSET_REGISTRY_REFRESH_INTERVAL_SECONDS)
+            run_item = _history_item(run_id)
+            if not run_item or not run_item.get("running"):
+                break
+            for ip, container_id, role, scenario_id in entries:
+                _push_asset_registry_entry(ip, container_id, role, scenario_id, run_id)
+    finally:
+        with LOCK:
+            _ASSET_REGISTRY_REFRESH_RUNS.discard(run_id)
 
 
 def _ensure_launcher_network_alias(container_name: str, role: str, alias: str, scenario_key: str = "") -> tuple[str, str] | None:
@@ -2843,6 +2887,14 @@ def _ensure_launcher_network_alias(container_name: str, role: str, alias: str, s
             return target.id, static_ip
         except Exception as e:
             print(f"[scenario-sync] Static IP {static_ip} unavailable for {container_name}, falling back to auto-assign: {e}", flush=True)
+            # The failed static-IP attempt can leave a half-created endpoint on
+            # the daemon side; disconnect defensively before retrying, or the
+            # plain connect() below can itself raise (docker-py has been seen
+            # to throw a bare AttributeError here instead of a clean APIError).
+            try:
+                network.disconnect(target, force=True)
+            except Exception:
+                pass
             network.connect(target, aliases=[alias])
             target.reload()
             fallback_attached = ((target.attrs or {}).get("NetworkSettings", {}).get("Networks", {}) or {}).get(LAUNCHER_NETWORK_NAME) or {}
@@ -3021,13 +3073,23 @@ def _sync_pmp_observation_with_scenario(scenario: dict[str, Any], run_id: str = 
     scenario_key = str(scenario.get("scenario_id") or scenario.get("project") or network_name or victim).strip()
     if not victim:
         return
+    registry_entries: list[tuple[str, str, str, str]] = []
     victim_identity = _ensure_launcher_network_alias(victim, role="victim", alias=PROMETHEUS_SCENARIO_ALIAS, scenario_key=scenario_key)
     if victim_identity:
         _push_asset_registry_entry(victim_identity[1], victim_identity[0], "victim", scenario_key, run_id)
+        registry_entries.append((victim_identity[1], victim_identity[0], "victim", scenario_key))
     if attacker:
         attacker_identity = _ensure_launcher_network_alias(attacker, role="attacker", alias=ATTACKER_SCENARIO_ALIAS, scenario_key=scenario_key)
         if attacker_identity:
             _push_asset_registry_entry(attacker_identity[1], attacker_identity[0], "attacker", scenario_key, run_id)
+            registry_entries.append((attacker_identity[1], attacker_identity[0], "attacker", scenario_key))
+    if run_id and registry_entries:
+        with LOCK:
+            already_refreshing = run_id in _ASSET_REGISTRY_REFRESH_RUNS
+            if not already_refreshing:
+                _ASSET_REGISTRY_REFRESH_RUNS.add(run_id)
+        if not already_refreshing:
+            threading.Thread(target=_asset_registry_refresh_loop, args=(run_id, registry_entries), daemon=True).start()
     if network_name:
         _ensure_container_on_network("pmp-soarca-core", network_name)
         _ensure_container_on_network("pmp-soarca-executor-ssh", network_name)
@@ -11547,6 +11609,8 @@ def stop_scenario(scenario_id: str) -> Any:
                 c.remove(force=True)
             except Exception:
                 continue
+
+    _delete_asset_registry_scenario(sid)
 
     # Ensure run-scoped containers for this scenario are also stopped/removed.
     try:

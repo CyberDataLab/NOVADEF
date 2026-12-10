@@ -24,15 +24,15 @@ iptables -F OUTPUT 2>/dev/null || true
 iptables -A INPUT  -i lo -j ACCEPT 2>/dev/null || true
 iptables -A OUTPUT -o lo -j ACCEPT 2>/dev/null || true
 # Re-install SOARCA SSH access so SOARCA can still connect post-isolation.
-# Scoped to 172.18.0.0/27 (infra range) NOT the full /24 — the attacker's
-# spoofed IPs (172.18.0.160-175) live inside the /24 but outside the /27, so a
+# Scoped to 172.20.0.0/27 (infra range) NOT the full /24 — the attacker's
+# spoofed IPs (172.20.0.160-175) live inside the /24 but outside the /27, so a
 # /24 whitelist here would let the attacker keep reaching port 2222 through the
 # "isolation", defeating the countermeasure.
 iptables -N NOVADEF_SOARCA_SSH 2>/dev/null || true
 iptables -F NOVADEF_SOARCA_SSH 2>/dev/null || true
-iptables -A NOVADEF_SOARCA_SSH -p tcp --dport 2222 -s 172.18.0.0/27 -j ACCEPT 2>/dev/null || true
-iptables -C INPUT -p tcp --dport 2222 -s 172.18.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || \
-  iptables -I INPUT 1 -p tcp --dport 2222 -s 172.18.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || true
+iptables -A NOVADEF_SOARCA_SSH -p tcp --dport 2222 -s 172.20.0.0/27 -j ACCEPT 2>/dev/null || true
+iptables -C INPUT -p tcp --dport 2222 -s 172.20.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || \
+  iptables -I INPUT 1 -p tcp --dport 2222 -s 172.20.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || true
 # Re-install the network-traffic counting chain jump that the flush removed, so
 # the GUI keeps measuring inbound network packets AFTER isolation (they will all
 # be counted by NOVADEF_NET_IN and then dropped by the policy -> effective ~0).

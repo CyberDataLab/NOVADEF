@@ -54,7 +54,7 @@ services:
       - misp-redis
       - misp-modules
     ports:
-      - "8080:80"
+      - "8081:80"
       - "8443:443"
     environment:
       - MYSQL_HOST=misp-db
@@ -62,7 +62,7 @@ services:
       - MYSQL_USER=misp
       - MYSQL_PASSWORD=misp_password
       - REDIS_FQDN=misp-redis
-      - MISP_BASEURL=http://localhost:8080
+      - MISP_BASEURL=http://localhost:8081
       - MISP_ADMIN_EMAIL=admin@novadef.local
       - MISP_ADMIN_PASSPHRASE=admin123!
       - CRON_USER_ID=1
@@ -81,8 +81,10 @@ services:
       - MISP_URL=https://misp-server # URL interna del contenedor MISP
       - MISP_KEY=NOVADEFMISPINTEGRATIONKEYpmp1234567890ab
       - MISP_VERIFY_CERT=False
-      # Conexión al Kafka de la PMP
-      - KAFKA_BROKER=kafka_novadef:29092 
+      # Conexión al Kafka de la PMP vía el listener LAN (misp-integrator vive
+      # en launcher_default, una red Docker distinta de la de kafka_novadef;
+      # el nombre interno no resuelve desde ahí, hace falta el broker externo).
+      - KAFKA_BROKER=${KAFKA_LAN_HOSTNAME:-kafka_novadef-node1.lan}:${KAFKA_PORT_EXTERNAL_LAN:-9094}
       - KAFKA_TOPICS=pmp_alerts
       # Conexión directa a MongoDB para correlación
       - MONGO_URI=mongodb://admin:admin123@mongodb_novadef:27017/
@@ -94,6 +96,8 @@ services:
       - OPENSEARCH_URL=https://opensearch-node:9200
       - OPENSEARCH_USER=admin
       - OPENSEARCH_PASSWORD=Mp0^MKFJdRq*qipBHLKc
+    extra_hosts:
+      - "${KAFKA_LAN_HOSTNAME:-kafka_novadef-node1.lan}:host-gateway"
     depends_on:
       - misp-server
 

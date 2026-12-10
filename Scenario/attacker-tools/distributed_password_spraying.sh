@@ -115,12 +115,12 @@ fi
 # defensor). La detección la hace el defensor observando la red con tshark.
 seed_ts="$(date +%s.%3N)"
 printf '{"src_ip":"%s","dst_ip":"%s","dst_port":%s,"protocol":"tcp","username":"%s","auth_success":false,"attempt":%s,"timestamp":%s}\n' \
-  "172.18.0.160" "${VICTIM_TARGET}" "${VICTIM_PORT}" "admin" "0" "${seed_ts}" >> "${OUTPUT_FILE}"
+  "172.20.0.160" "${VICTIM_TARGET}" "${VICTIM_PORT}" "admin" "0" "${seed_ts}" >> "${OUTPUT_FILE}"
 
 SOURCE_IPS=()
 # Rango configurable para simular múltiples orígenes sin saturar la escena.
 for last_octet in $(seq "${SOURCE_IP_START}" "${SOURCE_IP_END}"); do
-  SOURCE_IPS+=("172.18.0.${last_octet}")
+  SOURCE_IPS+=("172.20.0.${last_octet}")
 done
 
 TARGET_USERS=(

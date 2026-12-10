@@ -32,9 +32,9 @@ iptables -A NOVADEF_NET_IN -j RETURN 2>/dev/null || true
 iptables -C INPUT ! -i lo -j NOVADEF_NET_IN 2>/dev/null || iptables -I INPUT 1 ! -i lo -j NOVADEF_NET_IN 2>/dev/null || true
 echo "[victim-init] Cadena de conteo NOVADEF_NET_IN instalada (observabilidad de red)"
 
-# Pre-accept SSH desde la subred de INFRAESTRUCTURA de SOARCA (172.18.0.0/27,
+# Pre-accept SSH desde la subred de INFRAESTRUCTURA de SOARCA (172.20.0.0/27,
 # .0-.31) en puerto 2222 — NUNCA toda la /24. El atacante usa IPs spoofed en
-# 172.18.0.160-175 (dentro de la /24 pero fuera de la /27 de infra); si esta
+# 172.20.0.160-175 (dentro de la /24 pero fuera de la /27 de infra); si esta
 # whitelist cubriera la /24 completa, el atacante podría seguir hablando al
 # puerto 2222 incluso DESPUÉS del aislamiento (política DROP con excepción que
 # le da acceso). Restringir a /27 garantiza que el aislamiento sea real.
@@ -44,17 +44,17 @@ echo "[victim-init] Cadena de conteo NOVADEF_NET_IN instalada (observabilidad de
 # Las reglas de DROP del playbook se insertan DESPUÉS de esta, así que SOARCA
 # siempre tiene acceso prioritario independientemente de la contramedida activa.
 iptables -N NOVADEF_SOARCA_SSH 2>/dev/null || iptables -F NOVADEF_SOARCA_SSH 2>/dev/null || true
-iptables -A NOVADEF_SOARCA_SSH -p tcp --dport 2222 -s 172.18.0.0/27 -j ACCEPT 2>/dev/null || true
-iptables -C INPUT -p tcp --dport 2222 -s 172.18.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || \
-  iptables -I INPUT 1 -p tcp --dport 2222 -s 172.18.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || true
-echo "[victim-init] Regla ACCEPT-SSH para SOARCA (172.18.0.0/27:2222) instalada con prioridad máxima"
+iptables -A NOVADEF_SOARCA_SSH -p tcp --dport 2222 -s 172.20.0.0/27 -j ACCEPT 2>/dev/null || true
+iptables -C INPUT -p tcp --dport 2222 -s 172.20.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || \
+  iptables -I INPUT 1 -p tcp --dport 2222 -s 172.20.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || true
+echo "[victim-init] Regla ACCEPT-SSH para SOARCA (172.20.0.0/27:2222) instalada con prioridad máxima"
 
 # Helper function stored for use by isolation script:
 # Reinstall SOARCA SSH rule after any iptables flush.
 _install_soarca_ssh_rule() {
   iptables -N NOVADEF_SOARCA_SSH 2>/dev/null || true
   iptables -F NOVADEF_SOARCA_SSH 2>/dev/null || true
-  iptables -A NOVADEF_SOARCA_SSH -p tcp --dport 2222 -s 172.18.0.0/27 -j ACCEPT 2>/dev/null || true
-  iptables -C INPUT -p tcp --dport 2222 -s 172.18.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || \
-    iptables -I INPUT 1 -p tcp --dport 2222 -s 172.18.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || true
+  iptables -A NOVADEF_SOARCA_SSH -p tcp --dport 2222 -s 172.20.0.0/27 -j ACCEPT 2>/dev/null || true
+  iptables -C INPUT -p tcp --dport 2222 -s 172.20.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || \
+    iptables -I INPUT 1 -p tcp --dport 2222 -s 172.20.0.0/27 -j NOVADEF_SOARCA_SSH 2>/dev/null || true
 }

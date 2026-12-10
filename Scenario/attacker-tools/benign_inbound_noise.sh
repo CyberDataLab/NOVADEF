@@ -40,7 +40,7 @@ fi
 
 SOURCE_IPS=()
 for octet in $(seq "${SOURCE_IP_BASE}" $((SOURCE_IP_BASE + SOURCE_IP_COUNT - 1))); do
-  SOURCE_IPS+=("172.18.0.${octet}")
+  SOURCE_IPS+=("172.20.0.${octet}")
 done
 
 # Añadir las IPs de origen a la interfaz si no existen ya
