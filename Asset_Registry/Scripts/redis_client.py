@@ -68,6 +68,21 @@ async def get_by_ip(ip: str) -> ContainerRegistryEntry | None:
     return ContainerRegistryEntry.model_validate_json(raw) if raw else None
 
 
+async def get_by_scenario(scenario_id: str, role: str | None = None) -> list[ContainerRegistryEntry]:
+    """List registry entries for a scenario, optionally filtered by role, via the scenario_members index."""
+    r = await get_redis()
+    compound_ids = await r.smembers(f"registry:scenario_members:{scenario_id}")
+    entries: list[ContainerRegistryEntry] = []
+    for compound_id in compound_ids:
+        raw = await r.get(f"registry:by_container:{compound_id}")
+        if not raw:
+            continue
+        entry = ContainerRegistryEntry.model_validate_json(raw)
+        if role is None or entry.role == role:
+            entries.append(entry)
+    return entries
+
+
 async def delete_scenario(scenario_id: str) -> int:
     """Delete every registry entry belonging to a scenario, including its IP index entries."""
     r = await get_redis()

@@ -1,5 +1,7 @@
 """HTTP endpoints for the Asset Registry: read by container/IP, write and scenario-delete."""
-from fastapi import APIRouter, Depends, HTTPException, status
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 import redis_client
 from auth import require_write_key
@@ -31,6 +33,14 @@ async def read_by_ip(ip: str) -> ContainerRegistryEntry:
     if entry is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No registry entry for this IP")
     return entry
+
+
+@router.get("/registry/by-scenario/{scenario_id}", response_model=list[ContainerRegistryEntry])
+async def read_by_scenario(
+    scenario_id: str, role: Literal["victim", "attacker"] | None = Query(default=None)
+) -> list[ContainerRegistryEntry]:
+    """List registry entries for a scenario, optionally filtered by role (e.g. victim)."""
+    return await redis_client.get_by_scenario(scenario_id, role)
 
 
 @router.put(
